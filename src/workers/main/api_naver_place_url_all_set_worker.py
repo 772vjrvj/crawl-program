@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import csv
 import os
 import random
 import re
@@ -9,20 +10,23 @@ import requests
 import shutil
 import time
 from typing import Any, Dict, List, Optional, Union, Set, Pattern
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 import pandas as pd
 from bs4 import BeautifulSoup
+from openpyxl import load_workbook
 
 from src.utils.api_utils import APIClient
+from src.utils.selenium_utils import SeleniumUtils
 from src.utils.excel_utils import ExcelUtils
 from src.utils.file_utils import FileUtils
 from src.workers.api_base_worker import BaseApiWorker
+from src.repositories.worker_db_repository import WorkerDbRepository
 
 
 class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
 
-    LIMIT_IMAGE_SIZE: int = 1000
+    LIMIT_IMAGE_SIZE_MB: int = 1000
 
     # 네이버 플레이스 요청 제한 대응값
     PLACE_WAIT_MIN_SECONDS: float = 2.5
@@ -39,17 +43,31 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
         self.url_list: Optional[List[str]] = None
         self.columns: Optional[List[str]] = None
         self.csv_filename: Optional[str] = None
+        self.photo_csv_path: Optional[str] = None
         self.keyword_list: Optional[List[str]] = None
         self.site_name: str = "네이버 플레이스 URL"
         self.total_cnt: int = 0
+        self.worker_name: str = "naver_place_url_all"
+        self.detail_table_name: str = "naver_place_url_all"
         self.total_pages: int = 0
         self.current_cnt: int = 0
         self.before_pro_value: float = 0.0
         self.file_driver: Optional[FileUtils] = None
         self.excel_driver: Optional[ExcelUtils] = None
         self.api_client: Optional[APIClient] = None
+        self.photo_browser: Optional[SeleniumUtils] = None
         self.saved_ids: Set[str] = set()
-        self.image_size: int = 1000
+        self.db_repository: Optional[WorkerDbRepository] = None
+        self.auto_save_yn = True
+        self._cleaned_up = False
+        self._db_insert_failed = False
+        self._column_defs: List[Dict[str, Any]] = []
+        self.image_size_mb: int = 1000
+        self.photo_source: str = "place"
+        self.photo_media: str = "image"
+        self.photo_scroll_delay: float = 0.5
+        self._photo_thumbnail_urls: Dict[str, str] = {}
+        self._photo_business_type = "place"
         self.zip: bool = True
 
         # === 신규 ===
@@ -152,10 +170,68 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
     def init(self) -> bool:
         self.data_set()
         self.driver_set()
+        self.auto_save_yn = bool(self.get_setting_value(self.setting, "auto_save_yn"))
+        if not self.db_set():
+            self.cleanup()
+            return False
         self.log_signal_func(f"선택 항목 : {self.columns}")
         self.log_signal_func(f"[DEBUG] folder_path = {self.folder_path}")
         self.log_signal_func(f"[DEBUG] out_dir = {self.out_dir}")
         return True
+
+    def db_set(self) -> bool:
+        """다른 플레이스 워커와 동일한 이력 및 상세 저장소를 사용한다."""
+        config = self.read_runtime_customer_config(customer_name=self.worker_name)
+        columns = config.get("columns") or []
+        if not isinstance(columns, list) or not columns:
+            self.log_signal_func("❌ [config] columns가 없거나 형식이 올바르지 않습니다.")
+            return False
+        self._column_defs = columns
+        try:
+            self.db_repository = WorkerDbRepository(
+                db_path=self.get_runtime_db_path(), site_name=self.site_name,
+                worker_name=self.worker_name, detail_table_name=self.detail_table_name,
+                column_defs=columns, user_id=self.user, log_func=self.log_signal_func,
+                detail_log_fields=("id", "name"),
+            )
+            schemas = [
+                os.path.join("resources", "customers", "common", "db", "schema_hist.sql"),
+                os.path.join("resources", "customers", self.worker_name, "db", "schema_detail.sql"),
+            ]
+            if not self.db_repository.initialize(schemas, start_job=True):
+                return False
+            self.columns = list(self.db_repository.excel_columns)
+            self.log_signal_func(f"✅ [DB] 저장소 초기화 완료: {self.detail_table_name}")
+            return True
+        except Exception as e:
+            self.log_signal_func(f"❌ [DB] 초기화 실패: {e}")
+            return False
+
+    def _db_row(self, info: Dict[str, Any]) -> Dict[str, Any]:
+        """기존 수집값의 한글 키를 config 및 DB의 영문 컬럼으로 변환한다."""
+        mapping = {
+            "id": "아이디", "name": "이름", "addr_jibun": "주소(지번)",
+            "addr_road": "주소(도로명)", "category_main": "대분류", "category_sub": "소분류",
+            "visitorReviewsScore": "별점", "visitorReviewsTotal": "방문자리뷰수",
+            "votedKeywordReviewCount": "블로그리뷰수", "open_time1": "이용시간1",
+            "open_time2": "이용시간2", "category": "카테고리", "url": "URL",
+            "map": "지도", "amenities": "편의시설", "virtual_phone": "가상번호",
+            "phone": "전화번호", "site": "사이트", "region_info": "주소지정보",
+        }
+        row = {code: info.get(label, "") for code, label in mapping.items()}
+        # 기존 방식: 수집한 전체 이미지 URL을 JSON 배열로 저장
+        # row["image"] = json.dumps(info.get("이미지") or [], ensure_ascii=False)
+
+        # 현재 방식: 실제 유형의 업체 사진 페이지 주소만 저장
+        place_id = str(info.get("아이디") or "").strip()
+        business_type = str(getattr(self, "_photo_business_type", "place") or "place")
+        row["image"] = (
+            f"https://m.place.naver.com/{business_type}/{place_id}/photo"
+            if place_id else ""
+        )
+        if isinstance(row.get("site"), list):
+            row["site"] = ", ".join(str(value) for value in row["site"] if value)
+        return row
 
     # 프로그램 실행
     def main(self) -> bool:
@@ -183,6 +259,14 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
                 sub_dir=self.out_dir
             )
 
+            # 이미지 목록은 임시 CSV에 한 업체씩 저장한다.
+            csv_path = self.excel_driver.build_file_path(
+                self.csv_filename, self.folder_path, self.out_dir
+            )
+            self.photo_csv_path = os.path.splitext(csv_path)[0] + "_사진목록.csv"
+            with open(self.photo_csv_path, "w", encoding="utf-8-sig", newline="") as f:
+                csv.writer(f).writerow(["업체 아이디", "업체 이름", "원본 URL", "썸네일 URL"])
+
             results: List[Dict[str, Any]] = []
             pattern: Pattern[str] = re.compile(r"/(\d+)(?=[/?#]|$)")
 
@@ -194,21 +278,70 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
                 if match:
                     place_id = match.group(1)
 
+                    # 입력 URL에서 업체 ID 바로 앞의 유형을 확인한다.
+                    path_parts = [part for part in urlparse(url).path.split("/") if part]
+                    id_index = path_parts.index(place_id) if place_id in path_parts else -1
+                    candidate = path_parts[id_index - 1] if id_index > 0 else ""
+                    self._photo_business_type = (
+                        candidate if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", candidate) else "place"
+                    )
+
+                    row_start_at = time.strftime("%Y-%m-%d %H:%M:%S")
                     place_info = self.fetch_place_info(place_id)
+                    if not self.running:
+                        break
+                    row_end_at = time.strftime("%Y-%m-%d %H:%M:%S")
                     if not place_info:
-                        self.log_signal_func(f"⚠️ ID {place_id}의 상세 정보를 가져오지 못했습니다.")
+                        error = f"ID {place_id}의 상세 정보를 가져오지 못했습니다."
+                        self.log_signal_func(f"⚠️ {error}")
+                        if not self.db_repository.insert_detail(
+                            {"id": place_id, "url": url}, row_status="FAIL",
+                            row_error_message=error, row_start_at=row_start_at,
+                            row_end_at=row_end_at
+                        ):
+                            self._db_insert_failed = True
                         continue
+
+                    # 엑셀용 문구로 바꾸기 전에 원본 URL을 DB에 저장한다.
+                    if not self.db_repository.insert_detail(
+                        self._db_row(place_info), row_status="SUCCESS",
+                        row_start_at=row_start_at, row_end_at=row_end_at
+                    ):
+                        self._db_insert_failed = True
+                        self.log_signal_func(f"❌ [DB] 상세 저장 실패: {place_id}")
+                    else:
+                        self.log_signal_func(f"✅ [DB] 상세 저장 완료: {place_id}")
 
                     self.log_signal_func(
                         f"진행 : {index} / {len(self.url_list)}, 아이디: {place_id}, 이름: {place_info['이름']}"
                     )
-                    results.append(place_info)
+                    # 이미지 URL을 두 번째 시트용 임시 파일에 기록한다.
+                    image_urls = place_info.get("이미지") or []
+                    with open(self.photo_csv_path, "a", encoding="utf-8-sig", newline="") as f:
+                        writer = csv.writer(f)
+                        for image_url in image_urls:
+                            writer.writerow([
+                                place_id, place_info.get("이름", ""), image_url,
+                                self._photo_thumbnail_urls.get(image_url, "")
+                            ])
+                    # 엑셀 첫 시트에는 긴 목록 대신 위치와 건수만 표시한다.
+                    excel_info = dict(place_info)
+                    # config의 표시명(value)과 DB 코드(code)를 연결한다.
+                    row_values = self._db_row(place_info)
+                    for column in self._column_defs:
+                        code = str(column.get("code") or "")
+                        label = str(column.get("value") or "")
+                        if code in row_values and label:
+                            excel_info[label] = row_values[code]
+                    excel_info["이미지"] = f"사진목록 시트 참조 ({len(image_urls)}건)"
+                    excel_info["이미지 URL 목록"] = excel_info["이미지"]
+                    results.append(excel_info)
 
                     pro_value: float = (index / len(self.url_list)) * 1000000
                     self.progress_signal.emit(self.before_pro_value, pro_value)
                     self.before_pro_value = pro_value
 
-                    if index % 5 == 0:
+                    if results:
                         self.excel_driver.append_to_csv(
                             filename=self.csv_filename,
                             data_list=results,
@@ -228,25 +361,46 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
             pro_value = 1000000.0
             self.progress_signal.emit(self.before_pro_value, pro_value)
             self.before_pro_value = pro_value
+            if self.db_repository and self.db_repository.status == "RUNNING":
+                if not self.running:
+                    self.db_repository.set_job_result("STOP", "사용자 중단")
+                elif self._db_insert_failed:
+                    self.db_repository.set_job_result("FAIL", "상세 DB 저장 실패")
+                else:
+                    self.db_repository.set_job_result("SUCCESS")
 
         except Exception as e:
             self.log_signal_func(f"크롤링 에러: {e}")
+            if self.db_repository:
+                self.db_repository.set_job_result("FAIL", str(e))
+            return False
 
         return True
 
     # 데이터 세팅
     def data_set(self) -> None:
-        value: Any = self.get_setting_value(self.setting, "image_size")
-
+        value = self.get_setting_value(self.setting, "image_size")
         try:
-            num: int = int(value)
+            self.image_size_mb = int(value)
         except (TypeError, ValueError):
             raise ValueError(f"image_size 값이 올바르지 않습니다: {value}")
+        if not 1 <= self.image_size_mb <= self.LIMIT_IMAGE_SIZE_MB:
+            raise ValueError("image_size는 1 ~ 1000 MB 사이여야 합니다.")
 
-        if not (1 <= num <= self.LIMIT_IMAGE_SIZE):
-            raise ValueError(f"image_size는 1 ~ {self.LIMIT_IMAGE_SIZE} 사이여야 합니다 (현재 값: {num})")
+        self.photo_source = str(self.get_setting_value(self.setting, "photo_source") or "place").strip().lower()
+        self.photo_media = str(self.get_setting_value(self.setting, "photo_media") or "image").strip().lower()
+        if self.photo_source not in ("place", "blog", "all"):
+            raise ValueError("photo_source는 place, blog, all만 가능합니다.")
+        if self.photo_media not in ("image", "video", "all"):
+            raise ValueError("photo_media는 image, video, all만 가능합니다.")
+        delay = self.get_setting_value(self.setting, "photo_scroll_delay")
+        try:
+            self.photo_scroll_delay = float(0.5 if delay is None or str(delay).strip() == "" else delay)
+        except (TypeError, ValueError):
+            raise ValueError(f"스크롤 대기 시간이 올바르지 않습니다: {delay}")
+        if not 0.1 <= self.photo_scroll_delay <= 60:
+            raise ValueError("스크롤 대기 시간은 0.1 ~ 60초 사이여야 합니다.")
 
-        self.image_size = num
         self.zip = bool(self.get_setting_value(self.setting, "zip"))
 
         # === 신규 ===
@@ -278,16 +432,74 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
         return f"{self.safe_filename(self.site_name)}_{self.now_stamp()}.csv"
 
     def cleanup(self) -> None:
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        if self.db_repository:
+            try:
+                if self.db_repository.status == "RUNNING":
+                    self.db_repository.set_job_result("STOP" if not self.running else "FAIL", "사용자 중단" if not self.running else "비정상 종료")
+                if self.db_repository.finish_job():
+                    self.log_signal_func("✅ [DB] 작업 이력 저장 완료")
+                else:
+                    self.log_signal_func("❌ [DB] 작업 이력 저장 실패")
+            except Exception as e:
+                self.log_signal_func(f"❌ [DB] 작업 이력 저장 실패: {e}")
+            finally:
+                try:
+                    self.db_repository.close()
+                except Exception as e:
+                    self.log_signal_func(f"[cleanup] DB 종료 실패: {e}")
+                self.db_repository = None
+        if self.photo_browser:
+            try:
+                self.photo_browser.quit()
+            except Exception as e:
+                self.log_signal_func(f"[cleanup] 사진 브라우저 종료 실패: {e}")
+            self.photo_browser = None
+
         try:
-            if self.csv_filename and self.excel_driver:
-                self.excel_driver.convert_csv_to_excel_and_delete(
+            if self.auto_save_yn and self.csv_filename and self.excel_driver:
+                converted = self.excel_driver.convert_csv_to_excel_and_delete(
                     csv_filename=self.csv_filename,
                     folder_path=self.folder_path,
-                    sub_dir=self.out_dir
+                    sub_dir=self.out_dir,
+                    keep_csv=True
                 )
-                self.log_signal_func("✅ [엑셀 변환] 성공")
+                if converted:
+                    csv_path = self.excel_driver.build_file_path(
+                        self.csv_filename, self.folder_path, self.out_dir
+                    )
+                    excel_path = os.path.splitext(csv_path)[0] + ".xlsx"
+                    wb = load_workbook(excel_path)
+                    try:
+                        if "사진목록" in wb.sheetnames:
+                            del wb["사진목록"]
+                        ws = wb.create_sheet("사진목록")
+                        if self.photo_csv_path and os.path.exists(self.photo_csv_path):
+                            with open(self.photo_csv_path, encoding="utf-8-sig", newline="") as f:
+                                for row in csv.reader(f):
+                                    ws.append(row)
+                        else:
+                            ws.append(["업체 아이디", "업체 이름", "원본 URL", "썸네일 URL"])
+                        ws.freeze_panes = "A2"
+                        ws.auto_filter.ref = ws.dimensions
+                        ws.column_dimensions["A"].width = 18
+                        ws.column_dimensions["B"].width = 25
+                        ws.column_dimensions["C"].width = 60
+                        ws.column_dimensions["D"].width = 60
+                        wb.save(excel_path)
+                    finally:
+                        wb.close()
+                    # 두 시트 저장이 모두 성공한 경우에만 임시 CSV를 삭제한다.
+                    os.remove(csv_path)
+                    if self.photo_csv_path and os.path.exists(self.photo_csv_path):
+                        os.remove(self.photo_csv_path)
+                    self.log_signal_func("✅ [엑셀 변환] 업체 정보와 사진목록 저장 성공")
+                else:
+                    self.log_signal_func("⚠️ [엑셀 변환] 실패 또는 데이터 없음. CSV를 유지합니다.")
         except Exception as e:
-            self.log_signal_func(f"[cleanup] 엑셀 변환 실패: {e}")
+            self.log_signal_func(f"[cleanup] 엑셀 변환 실패: {e} (임시 CSV 유지)")
 
         try:
             if self.api_client:
@@ -311,12 +523,15 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
     def stop(self) -> None:
         self.log_signal_func("✅ stop 시작")
         self.running = False
+        if self.db_repository:
+            self.db_repository.set_job_result("STOP", "사용자 중단")
         time.sleep(2.5)
         self.cleanup()
         self.log_signal_func("✅ stop 완료")
 
     # 마무리
     def destroy(self) -> None:
+        self.cleanup()
         self.progress_signal.emit(self.before_pro_value, 1000000)
         self.log_signal_func("✅ destroy")
         time.sleep(2.5)
@@ -398,166 +613,283 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
         except (ValueError, TypeError):
             return ""
 
-    def build_payload(self, place_id: str, si: Optional[int] = None, lc: Optional[Union[int, str]] = None) -> List[Dict[str, Any]]:
-        cursors: List[Dict[str, Any]] = [
-            {"id": "biz"}, {"id": "clip"}, {"id": "cp0"},
-            {"id": "aiView"}, {"id": "visitorReview"},
-            {"id": "imgSas"}, {"id": "cp"}
-        ]
-        if si is not None:
-            for c in cursors:
-                if c.get("id") == "imgSas":
-                    c["startIndex"] = si
-                    if lc is not None:
-                        c["lastCursor"] = str(lc)
-                        c["hasNext"] = True
-                    break
 
-        return [{
-            "operationName": "getPhotoViewerItems",
-            "variables": {
-                "input": {
-                    "businessId": place_id,
-                    "businessType": "place",
-                    "cursors": cursors,
-                    "excludeAuthorIds": [],
-                    "excludeSection": [],
-                    "excludeClipIds": [],
-                    "dateRange": ""
+    def _get_photo_browser(self):
+        if self.photo_browser and self.photo_browser.driver:
+            return self.photo_browser.driver
+        browser = SeleniumUtils(headless=False, log_func=self.log_signal_func)
+        self.photo_browser = browser
+        driver = browser.start_driver(view_mode="browser", window_size=(1920, 1080))
+        # 페이지 로딩 전 후킹을 설치하고 여러 업체에서 같은 브라우저를 재사용한다.
+        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": """
+            window.photoResponses = [];
+            window.photoHttp429 = false;
+            window.photoHookStatuses = [];
+            window.photoHookErrors = [];
+            window.photoGraphqlErrors = [];
+            function isPhotoGraphql(url) {
+                try {
+                    const parsed = new URL(String(url), location.href);
+                    return parsed.hostname === 'api.place.naver.com' &&
+                        (parsed.pathname === '/place/graphql' || parsed.pathname === '/graphql');
+                } catch (e) { return false; }
+            }
+            function savePhotoResponse(text) {
+                try {
+                    const data = JSON.parse(text);
+                    for (const item of (Array.isArray(data) ? data : [data])) {
+                        if (Array.isArray(item?.errors)) {
+                            for (const error of item.errors) {
+                                window.photoGraphqlErrors.push({
+                                    message: String(error.message || ''),
+                                    code: error.extensions?.code || '',
+                                    status: error.status || ''
+                                });
+                            }
+                        }
+                        const viewer = item?.data?.photoViewer;
+                        if (viewer && Array.isArray(viewer.photos)) window.photoResponses.push(viewer);
+                    }
+                } catch (e) {}
+            }
+            const originalFetch = window.fetch;
+            window.fetch = async function(...args) {
+                let response;
+                try {
+                    response = await originalFetch.apply(this, args);
+                } catch (error) {
+                    const url = String(args[0]?.url || args[0]);
+                    if (isPhotoGraphql(url)) window.photoHookErrors.push(String(error));
+                    throw error;
                 }
-            },
-            "query": "query getPhotoViewerItems($input: PhotoViewerInput) {\n  photoViewer(input: $input) {\n    cursors { id startIndex hasNext lastCursor __typename }\n    photos { viewId originalUrl originalDate width height title text desc link date photoType mediaType option { channelName dateString playCount likeCount __typename } to relation logId author { id nickname from imageUrl objectId url borderImageUrl __typename } votedKeywords { code iconUrl iconCode name __typename } visitCount originType isFollowing businessName rating externalLink { title url __typename } sourceTitle moment { channelId contentId momentId gdid blogRelation statAllowYn category docNo __typename } video { videoId videoUrl trailerUrl __typename } music { artists title __typename } clip { serviceType createdAt __typename } __typename }\n    __typename\n  }\n}"
-        }]
+                if (isPhotoGraphql(response.url)) {
+                    window.photoHookStatuses.push(response.status);
+                    if (response.status === 429) window.photoHttp429 = true;
+                    response.clone().text().then(savePhotoResponse).catch(() => {});
+                }
+                return response;
+            };
+            const open = XMLHttpRequest.prototype.open;
+            const send = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.open = function(method, url, ...args) {
+                this.photoHookUrl = String(url);
+                return open.call(this, method, url, ...args);
+            };
+            XMLHttpRequest.prototype.send = function(body) {
+                if (isPhotoGraphql(this.photoHookUrl)) {
+                    this.addEventListener('load', function() {
+                        window.photoHookStatuses.push(this.status);
+                        if (this.status === 429) window.photoHttp429 = true;
+                        try { savePhotoResponse(this.responseText); } catch (e) {}
+                    });
+                }
+                return send.call(this, body);
+            };
+        """})
+        return driver
 
-    # 이미지 다운로드
-    def fetch_place_image(self, place_id: str, name: str) -> List[str]:
-        image_url_list: List[str] = []
-        url: str = "https://api.place.naver.com/place/graphql"
-        headers: Dict[str, str] = {
-            "accept": "*/*",
-            "accept-language": "ko",
-            "content-type": "application/json",
-            "referer": f"https://m.place.naver.com/place/{place_id}/photo",
-            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
-        }
-
-        parts_all: List[Dict[str, Any]] = []
-        for si, lc in [(None, None), (40, "41"), (60, "61"), (80, "81"), (100, "101")]:
-            if not self.running:
-                return image_url_list
-
-            if not self.api_client:
-                self.log_signal_func("[에러] api_client가 초기화되지 않았습니다.")
-                return image_url_list
-
-            parts: Any = self._call_place_api(
-                f"이미지 GraphQL Place ID {place_id} ({si or 0})",
-                lambda: self.api_client.post(
-                    url=url,
-                    headers=headers,
-                    json=self.build_payload(place_id, si, lc),
-                ),
-            )
-            self.log_signal_func(f"이미지 다운로드 {place_id} {si} 호출")
-
-            if isinstance(parts, list):
-                parts_all.extend([p for p in parts if isinstance(p, dict)])
-
-        photos: List[Dict[str, Any]] = []
-        for part in parts_all:
-            if not self.running:
-                return image_url_list
-            data = part.get("data")
-            if not isinstance(data, dict):
-                continue
-            pv = data.get("photoViewer")
-            if isinstance(pv, dict):
-                ph = pv.get("photos", [])
-                if isinstance(ph, list):
-                    photos.extend([x for x in ph if isinstance(x, dict)])
-
+    def _collect_photo_urls(self, place_id: str, name: str) -> List[str]:
+        """직접 API를 호출하지 않고 페이지 스크롤로 발생한 응답을 수집한다."""
+        driver = self._get_photo_browser()
+        self._photo_thumbnail_urls = {}
+        image_urls: List[str] = []
         seen: Set[str] = set()
-        for p in photos:
-            if not self.running:
-                return image_url_list
-            u = p.get("originalUrl")
-            if u and isinstance(u, str) and u not in seen:
-                seen.add(u)
-                image_url_list.append(u)
+        business_type = getattr(self, "_photo_business_type", "place")
+        driver.get(f"https://m.place.naver.com/{business_type}/{place_id}/photo")
+        self.log_signal_func(f"사진 응답 대기: {name}({place_id})")
+        # 페이지가 비동기로 첫 요청을 보낼 시간을 짧게 확보한다.
+        initial_deadline = time.monotonic() + 10
+        last_response_at = None
+        next_wait_log = time.monotonic()
+        response_count = 0
+        completed = False
+        while self.running:
+            state = driver.execute_script("""
+                return {responses: (window.photoResponses || []).splice(0),
+                        limited: window.photoHttp429, statuses: window.photoHookStatuses || [],
+                        hookInstalled: Array.isArray(window.photoResponses),
+                        errors: window.photoHookErrors || [],
+                        graphqlErrors: window.photoGraphqlErrors || [],
+                        navigationStatus: performance.getEntriesByType('navigation')[0]?.responseStatus || null,
+                        title: document.title, ready: document.readyState};
+            """) or {}
+            now = time.monotonic()
+            if last_response_at is None and now >= next_wait_log:
+                self.log_signal_func(
+                    f"사진 첫 응답 대기: 남은 시간 {max(0, int(initial_deadline - now))}초 / "
+                    f"페이지={driver.current_url} / 제목={state.get('title')} / "
+                    f"준비={state.get('ready')} / 후킹={state.get('hookInstalled')} / "
+                    f"페이지 HTTP={state.get('navigationStatus')} / "
+                    f"GraphQL 상태={state.get('statuses')} / "
+                    f"통신 오류={state.get('errors')} / GraphQL 오류={state.get('graphqlErrors')}"
+                )
+                next_wait_log = now + 5
+            for response in state.get("responses") or []:
+                response_count += 1
+                last_response_at = time.monotonic()
+                page_photos = response.get("photos") or []
+                for photo in page_photos:
+                    if not isinstance(photo, dict):
+                        continue
+                    is_blog = photo.get("sourceTitle") == "블로그"
+                    if self.photo_source == "blog" and not is_blog:
+                        continue
+                    if self.photo_source == "place" and is_blog:
+                        continue
+                    if self.photo_media != "all" and str(photo.get("mediaFormat") or "").lower() != self.photo_media:
+                        continue
+                    original = photo.get("originalUrl")
+                    if not isinstance(original, str) or not original.startswith(("http://", "https://")) or original in seen:
+                        continue
+                    seen.add(original)
+                    image_urls.append(original)
+                    self._photo_thumbnail_urls[original] = photo.get("thumbnailUrl") or ""
+                self.log_signal_func(f"사진 응답 {response_count}회: {len(page_photos)}건 / 수집 {len(image_urls)}건")
+                cursors = response.get("cursors") or []
+                if cursors and all(isinstance(c, dict) and c.get("hasNext") is False for c in cursors):
+                    completed = True
+            if state.get("limited"):
+                self._increase_rest_after_429()
+                self.log_signal_func("⚠️ 사진 요청이 HTTP 429로 제한되어 부분 수집을 종료합니다.")
+                break
+            if completed:
+                self.log_signal_func(f"사진 마지막 페이지 확인: {len(image_urls)}건")
+                break
+            now = time.monotonic()
+            if last_response_at is None and now >= initial_deadline:
+                self.log_signal_func(
+                    f"⚠️ 첫 사진 응답 대기 시간 초과: URL={driver.current_url}, "
+                    f"제목={state.get('title')}, 준비={state.get('ready')}, "
+                    f"후킹={state.get('hookInstalled')}, 페이지 HTTP={state.get('navigationStatus')}, "
+                    f"GraphQL 상태={state.get('statuses')}, 통신 오류={state.get('errors')}, "
+                    f"GraphQL 오류={state.get('graphqlErrors')}"
+                )
+                self.log_signal_func("⚠️ 첫 사진 응답이 없어 이 업체의 사진 수집을 종료합니다.")
+                break
+            if last_response_at is not None and now - last_response_at >= 33:
+                self.log_signal_func(f"⚠️ 사진 응답이 33초 동안 없어 부분 수집 종료: {len(image_urls)}건")
+                break
+            for _ in range(3):
+                if not self.running:
+                    break
+                driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+                if not self._wait_crawl_delay(0.2):
+                    break
+            if not self._wait_crawl_delay(self.photo_scroll_delay):
+                break
+        return image_urls
 
-        # 저장 폴더
-        safe_name: str = re.sub(r'[\\/:*?"<>|]+', "_", str(name))
-        folder_name: str = f"{safe_name}({place_id})"
+    def fetch_place_image(self, place_id: str, name: str) -> List[str]:
+        try:
+            image_url_list = self._collect_photo_urls(place_id, name)
+        except Exception as e:
+            self.log_signal_func(f"[에러] 사진 화면 조회 실패: {place_id}: {e}")
+            return []
+        if not self.running or not image_url_list:
+            return image_url_list
+        if not self.excel_driver:
+            self.log_signal_func("[에러] excel_driver가 초기화되지 않았습니다.")
+            return image_url_list
 
-        # 엑셀 저장 폴더 기준으로 images 폴더 생성
+        safe_name = re.sub(r'[\\/:*?"<>|]+', "_", str(name))
+        folder_name = f"{safe_name}({place_id})"
         base_dir = self.excel_driver.resolve_output_dir(self.folder_path)
         image_root = os.path.join(base_dir, self.out_dir, "images")
-
-        os.makedirs(image_root, exist_ok=True)
-
-        folder: str = os.path.join(image_root, folder_name)
+        folder = os.path.join(image_root, folder_name)
+        # 기존 실행 파일과 섞이지 않도록 새 폴더를 만든다.
+        if os.path.exists(folder):
+            base_name = folder_name + "_" + self.now_stamp()
+            folder_name = base_name
+            suffix = 1
+            while os.path.exists(os.path.join(image_root, folder_name)):
+                folder_name = f"{base_name}_{suffix}"
+                suffix += 1
+            folder = os.path.join(image_root, folder_name)
         os.makedirs(folder, exist_ok=True)
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+        saved = 0
+        saved_bytes = 0
+        max_bytes = self.image_size_mb * 1024 * 1024
+        self.log_signal_func(f"다운로드 용량 제한: {self.image_size_mb}MB (원본 이미지 파일 합계)")
+        self.log_signal_func(f"이미지 다운로드 시작: 총 {len(image_url_list)}개 / 저장 폴더: {folder}")
+        class ImageSizeLimitReached(Exception):
+            pass
 
-        limit_mb: int = int(getattr(self, "image_size", self.image_size))
-        if limit_mb < 1 or limit_mb > self.LIMIT_IMAGE_SIZE:
-            raise ValueError(f"image_size는 1 ~ {self.LIMIT_IMAGE_SIZE} 사이여야 합니다.")
-        limit_bytes: int = limit_mb * 1024 * 1024
-
-        ua: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
-        total: int = 0
-
-        for idx, img_url in enumerate(image_url_list, 1):
+        for idx, image_url in enumerate(image_url_list, 1):
             if not self.running:
                 return image_url_list
-            path: str = urlparse(img_url).path
-            ext: str = os.path.splitext(path)[1].lower()
-            if not ext or len(ext) > 5:
-                ext = ".jpg"
-            fname: str = f"{folder_name}_{idx}{ext}"
-            fpath: str = os.path.join(folder, fname)
-
-            with requests.get(img_url, stream=True, headers={"user-agent": ua}, timeout=20) as r:
-                r.raise_for_status()
-
-                cl_hdr = r.headers.get("Content-Length")
-                content_len: Optional[int] = None
-                if cl_hdr:
-                    try:
-                        content_len = int(cl_hdr)
-                    except Exception:
-                        content_len = None
-
-                if content_len is not None and (total + content_len > limit_bytes):
-                    break
-
-                written: int = 0
-                with open(fpath, "wb") as f:
-                    for chunk in r.iter_content(8192):
-                        if not chunk:
-                            continue
-                        if content_len is None and (total + written + len(chunk) > limit_bytes):
-                            f.close()
-                            try:
-                                os.remove(fpath)
-                            except Exception:
-                                pass
-                            written = 0
-                            break
-                        f.write(chunk)
-                        written += len(chunk)
-
-            total += written
-            if total >= limit_bytes:
+            if saved_bytes >= max_bytes:
+                self.log_signal_func(f"이미지 용량 제한 {self.image_size_mb}MB 도달. 다운로드를 종료합니다.")
                 break
-
-        if self.zip:
-            base = os.path.join(image_root, folder_name)
+            thumbnail = self._photo_thumbnail_urls.get(image_url, "")
+            candidates = [image_url]
+            if thumbnail and thumbnail != image_url:
+                candidates.append(thumbnail)
+            success = False
+            limit_reached = False
+            for url in candidates:
+                fpath = ""
+                try:
+                    with requests.get(url, stream=True, headers={"user-agent": ua}, timeout=20) as r:
+                        r.raise_for_status()
+                        content_type = (r.headers.get("Content-Type") or "").split(";", 1)[0].lower()
+                        if not content_type.startswith("image/"):
+                            raise ValueError(f"이미지 응답이 아닙니다: {content_type}")
+                        ext_map = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif", "image/avif": ".avif"}
+                        ext = ext_map.get(content_type, ".jpg")
+                        fpath = os.path.join(folder, f"{folder_name}_{idx}{ext}")
+                        file_bytes = 0
+                        with open(fpath, "wb") as f:
+                            for chunk in r.iter_content(8192):
+                                if not self.running:
+                                    break
+                                if chunk:
+                                    if saved_bytes + file_bytes + len(chunk) > max_bytes:
+                                        raise ImageSizeLimitReached()
+                                    f.write(chunk)
+                                    file_bytes += len(chunk)
+                        if not self.running:
+                            os.remove(fpath)
+                            return image_url_list
+                    saved += 1
+                    saved_bytes += file_bytes
+                    success = True
+                    break
+                except ImageSizeLimitReached:
+                    if fpath and os.path.exists(fpath):
+                        os.remove(fpath)
+                    limit_reached = True
+                    self.log_signal_func(
+                        f"이미지 용량 제한 {self.image_size_mb}MB에 도달하여 다운로드 종료: "
+                        f"{saved}개 / {saved_bytes / (1024 * 1024):.2f}MB"
+                    )
+                    break
+                except (requests.RequestException, OSError, ValueError) as e:
+                    if fpath and os.path.exists(fpath):
+                        try:
+                            os.remove(fpath)
+                        except OSError:
+                            pass
+                    if url == candidates[-1]:
+                        self.log_signal_func(f"⚠️ 이미지 다운로드 실패 ({idx}): {e}")
+            if limit_reached:
+                break
+            failed = idx - saved
+            self.log_signal_func(
+                f"이미지 다운로드 진행: {idx}/{len(image_url_list)}개 처리 / "
+                f"성공 {saved}개 / 실패 {failed}개 / "
+                f"용량 {saved_bytes / (1024 * 1024):.2f}MB / {self.image_size_mb}MB"
+            )
+        self.log_signal_func(f"이미지 저장 완료: {saved}/{len(image_url_list)}개 / {saved_bytes / (1024 * 1024):.2f}MB")
+        if self.running and self.zip and saved:
             try:
-                zip_path = shutil.make_archive(base, "zip", root_dir=image_root, base_dir=folder_name)
+                zip_path = shutil.make_archive(
+                    os.path.join(image_root, folder_name), "zip",
+                    root_dir=image_root, base_dir=folder_name,
+                )
                 self.log_signal_func(f"압축 완료: {zip_path}")
             except Exception as e:
                 self.log_signal_func(f"압축 실패: {e}")
-
         return image_url_list
 
     def _find_place_detail_key(self, root_query: Any, place_id: str) -> str:
@@ -570,6 +902,24 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
             if isinstance(key, str) and key.startswith("placeDetail(") and id_token in key:
                 return key
         return ""
+
+    def _set_photo_business_type_from_html(self, soup: BeautifulSoup, place_id: str) -> None:
+        """상세 HTML의 og:url에서 실제 업체 유형을 확인한다."""
+        tag = soup.find("meta", attrs={"property": "og:url"})
+        if not tag:
+            tag = soup.find("meta", attrs={"id": "og:url"})
+        meta_url = str(tag.get("content") or "").strip() if tag else ""
+        parsed = urlparse(meta_url)
+        parts = [part for part in parsed.path.split("/") if part]
+        if (parsed.scheme == "https" and parsed.hostname in ("m.place.naver.com", "place.naver.com")
+                and len(parts) >= 2 and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", parts[0])
+                and parts[1] == str(place_id)):
+            self._photo_business_type = parts[0]
+            self.log_signal_func(f"사진 업체 유형 확인: {place_id} / {parts[0]} (og:url)")
+        else:
+            self.log_signal_func(
+                f"사진 업체 유형 확인 불가: {place_id} / 입력 주소 기준 {self._photo_business_type} 사용"
+            )
 
     # 상세조회
     def fetch_place_info(self, place_id: str) -> Optional[Dict[str, Any]]:
@@ -589,7 +939,7 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
                 "sec-fetch-dest": "document",
                 "sec-fetch-mode": "navigate",
                 "sec-fetch-site": "none",
-                "referer": f"{url}",
+                "referer": f"https://m.place.naver.com/place/{place_id}",
                 "sec-fetch-user": "?1",
                 "upgrade-insecure-requests": "1",
                 "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36"
@@ -608,6 +958,7 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
                 return None
 
             soup = BeautifulSoup(response, "html.parser")
+            self._set_photo_business_type_from_html(soup, place_id)
             script_tag = soup.find("script", string=re.compile("window.__APOLLO_STATE__"))
 
             if not script_tag or not script_tag.string:

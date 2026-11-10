@@ -352,6 +352,36 @@ class APIClient:
             self._log(f"🌐 네트워크 연결 오류입니다. {e}")
         except HTTPError as e:
             self._log(f"📛 HTTP 오류 발생: {e}")
+
+            response = e.response
+
+            if response is not None:
+                request = response.request
+
+                self._log(
+                    f"🔎 최종 요청: "
+                    f"{request.method if request else '알 수 없음'} "
+                    f"{response.url}"
+                )
+                self._log(
+                    f"🔎 허용 메서드(Allow): "
+                    f"{response.headers.get('Allow', '응답 헤더에 없음')}"
+                )
+
+                if response.history:
+                    for previous in response.history:
+                        previous_request = previous.request
+
+                        self._log(
+                            f"🔎 리다이렉트: "
+                            f"{previous_request.method if previous_request else '알 수 없음'} "
+                            f"{previous.status_code} "
+                            f"{previous.url}"
+                        )
+
+                self._log(
+                    f"🔎 오류 응답 내용: {response.text[:500]}"
+                )
         except URLRequired as e:
             self._log(f"❗ 유효한 URL이 필요합니다. {e}")
         except RequestException as e:
