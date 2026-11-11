@@ -10,6 +10,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
+# NXT 요청은 브라우저와 유사한 연결을 위해 curl_cffi를 사용합니다.
+from curl_cffi import requests as curl_requests
 from bs4 import BeautifulSoup, Tag
 from requests import Session
 
@@ -44,18 +46,15 @@ class ApiKrxNextradeSetWorker(BaseApiWorker):
 
         self.nx_url: str = "https://www.nextrade.co.kr/brdinfoTime/brdinfoTimeList.do"
 
+        # 단독 테스트에서 성공한 GET 요청 헤더 (쿠키는 사용하지 않음)
         self.nx_headers: Dict[str, str] = {
-            "accept": "application/json, text/javascript, */*; q=0.01",
-            "accept-language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
-            "content-type": "application/x-www-form-urlencoded",
-            "origin": "https://www.nextrade.co.kr",
-            "referer": "https://www.nextrade.co.kr/menu/transactionStatusMain/menuList.do",
-            "user-agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/143.0.0.0 Safari/537.36"
+            "accept": (
+                "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                "image/avif,image/webp,image/apng,*/*;q=0.8"
             ),
-            "x-requested-with": "XMLHttpRequest",
+            "accept-language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+            "cache-control": "no-cache",
+            "pragma": "no-cache",
         }
 
         # NAVER 오늘자 전용 설정
@@ -474,8 +473,31 @@ class ApiKrxNextradeSetWorker(BaseApiWorker):
         nx: List[Dict[str, Any]] = self.fetch_nextrade(ymd)
         self.log_signal_func(f"[PROCESS] NXT 수집 완료 - 날짜={ymd}, 건수={len(nx)}")
 
-        krx_map: Dict[str, Dict[str, Any]] = {self.only_digits(r.get("ISU_SRT_CD")): r for r in krx}
-        nx_map: Dict[str, Dict[str, Any]] = {self.only_digits(str(r.get("isuSrdCd", "")).replace("A", "")): r for r in nx}
+        # 원본 종목코드를 보존하면서 중복 여부를 확인한다.
+        code_groups: Dict[str, List[Dict[str, Any]]] = {}
+        for row in krx:
+            original_code = str(row.get("ISU_SRT_CD") or "").strip()
+            converted_code = self.normalize_stock_code(original_code)
+            code_groups.setdefault(converted_code, []).append({
+                "원본코드": original_code,
+                "종목명": str(row.get("ISU_ABBRV") or "").strip(),
+            })
+
+        duplicate_groups = {
+            code: items for code, items in code_groups.items() if len(items) > 1
+        }
+        self.log_signal_func(
+            f"[종목코드 확인] 날짜={ymd}, 원본={len(krx)}건, "
+            f"변환 후 코드={len(code_groups)}개, 중복 그룹={len(duplicate_groups)}개, "
+            f"겹쳐서 줄어든 건수={len(krx) - len(code_groups)}건"
+        )
+        for converted_code, items in duplicate_groups.items():
+            self.log_signal_func(
+                f"[종목코드 중복] 변환코드={converted_code or '(빈값)'}, 종목={items}"
+            )
+
+        krx_map: Dict[str, Dict[str, Any]] = {self.normalize_stock_code(r.get("ISU_SRT_CD")): r for r in krx if self.normalize_stock_code(r.get("ISU_SRT_CD"))}
+        nx_map: Dict[str, Dict[str, Any]] = {self.normalize_stock_code(r.get("isuSrdCd"), nxt=True): r for r in nx if self.normalize_stock_code(r.get("isuSrdCd"), nxt=True)}
 
         all_codes = set(krx_map.keys()) | set(nx_map.keys())
         self.log_signal_func(
@@ -765,21 +787,30 @@ class ApiKrxNextradeSetWorker(BaseApiWorker):
             try:
                 self.log_signal_func(f"📄 NXT 요청 시작 - page={page}")
 
-                resp = self.api_client.post(
+                # NXT만 curl_cffi GET 사용: 쿠키 없이 테스트에 성공한 방식입니다.
+                # params는 기존 조회 조건을 URL 쿼리 문자열로 전달합니다.
+                resp = curl_requests.get(
                     self.nx_url,
                     headers=self.nx_headers,
-                    data=payload
+                    params=payload,
+                    impersonate="chrome",
+                    timeout=20,
                 )
 
                 time.sleep(random.uniform(1, 2))
 
-                if not resp:
-                    self.log_signal_func(f"⚠️ NXT 응답 없음 - page={page}")
-                    break
+                # HTTP 오류를 빈 데이터가 아닌 오류로 로그에 남깁니다.
+                if resp.status_code == 403:
+                    raise RuntimeError("NXT 접근 차단 (HTTP 403)")
+                resp.raise_for_status()
 
-                self.log_signal_func(f"✅ NXT 응답 수신 - page={page}, resp_len={len(resp)}")
+                self.log_signal_func(
+                    f"✅ NXT 응답 수신 - page={page}, "
+                    f"status={resp.status_code}, resp_len={len(resp.content)}"
+                )
 
-                data: Dict[str, Any] = json.loads(resp)
+                # Content-Type이 text/html이어도 실제 응답은 JSON일 수 있습니다.
+                data: Dict[str, Any] = resp.json()
                 items: List[Dict[str, Any]] = data.get("brdinfoTimeList", [])
 
                 if total_cnt == 0:
@@ -848,9 +879,9 @@ class ApiKrxNextradeSetWorker(BaseApiWorker):
 
             self.krx_last_rows = out_block
             self.krx_last_rows_map = {
-                self.only_digits(row.get("ISU_SRT_CD")): row
+                self.normalize_stock_code(row.get("ISU_SRT_CD")): row
                 for row in out_block
-                if self.only_digits(row.get("ISU_SRT_CD"))
+                if self.normalize_stock_code(row.get("ISU_SRT_CD"))
             }
 
             self.log_signal_func(f"[KRX-LAST] 최근 1일치 캐시 로딩 완료: {len(self.krx_last_rows)}건")
@@ -880,7 +911,7 @@ class ApiKrxNextradeSetWorker(BaseApiWorker):
         compared_count = 0
 
         for today_row in top10_today:
-            code = self.only_digits(today_row.get("ISU_SRT_CD"))
+            code = self.normalize_stock_code(today_row.get("ISU_SRT_CD"))
             if not code:
                 continue
 
@@ -958,27 +989,100 @@ class ApiKrxNextradeSetWorker(BaseApiWorker):
     # NAVER today fetch
     # =========================
     def fetch_krx_today_from_naver(self, ymd: str) -> List[Dict[str, Any]]:
-        all_result: List[Dict[str, Any]] = []
+        """오늘 시세: 네이버 JSON API를 코스피/코스닥별로 순차 조회한다."""
+        api_url = "https://stock.naver.com/api/domestic/market/stock/default"
+        headers = {
+            "User-Agent": self.naver_market_headers.get("User-Agent", "Mozilla/5.0"),
+            "Referer": "https://stock.naver.com/market/stock/kr/stocklist/capitalization",
+            "Accept": "application/json, text/plain, */*",
+        }
+        markets = (("KOSPI", "STK", "0"), ("KOSDAQ", "KSQ", "1"))
+        all_rows: List[Dict[str, Any]] = []
+        seen_codes = set()
 
-        for market_info in self.naver_markets:
-            if not self.running:
-                return all_result
-
-            self.log_signal_func(f"[NAVER] {market_info['MKT_NM']} 수집 시작")
-
+        def number(item: Dict[str, Any], field: str) -> int:
+            value = item.get(field)
+            if value is None or str(value).strip() == "":
+                raise ValueError(f"필수 숫자 누락: {field}, 종목={item.get('itemcode')}")
             try:
-                if market_info["market_type"] == "KONEX":
-                    market_rows = self.collect_konex(market_info, ymd)
-                else:
-                    market_rows = self.collect_market_all(market_info, ymd)
-
-                self.log_signal_func(f"[NAVER] {market_info['MKT_NM']} 수집 완료: {len(market_rows)}건")
-                all_result.extend(market_rows)
-
+                value_decimal = Decimal(str(value).replace(",", "").strip())
+                if not value_decimal.is_finite() or value_decimal != value_decimal.to_integral_value():
+                    raise ValueError("정수가 아님")
+                return int(value_decimal)
             except Exception as e:
-                self.log_signal_func(f"[NAVER] {market_info['MKT_NM']} 수집 실패: {e}")
+                raise ValueError(f"숫자 변환 실패: {field}, 종목={item.get('itemcode')}") from e
 
-        return all_result
+        try:
+            with requests.Session() as session:
+                session.headers.update(headers)
+                for market_name, market_id, sosok in markets:
+                    self.log_signal_func(f"[NAVER] {market_name} 수집 시작")
+                    market_count = 0
+                    for page in range(100):
+                        if not self.running:
+                            self.log_signal_func("[NAVER] 사용자 중단으로 오늘 데이터 수집 취소")
+                            return []
+                        params = {
+                            "tradeType": "KRX", "marketType": market_name,
+                            "orderType": "marketSum", "startIdx": page, "pageSize": 100,
+                        }
+                        response = session.get(api_url, params=params, timeout=(10, 20))
+                        response.raise_for_status()
+                        data = response.json()
+                        if not isinstance(data, list):
+                            raise ValueError(f"{market_name} 응답이 목록이 아닙니다. page={page}")
+                        self.log_signal_func(f"[NAVER][{market_name}] startIdx={page} rows={len(data)}")
+                        if not data:
+                            if page == 0:
+                                raise ValueError(f"{market_name} 첫 페이지가 비어 있습니다.")
+                            break
+                        for item in data:
+                            if not isinstance(item, dict):
+                                raise ValueError("종목 응답이 객체가 아닙니다.")
+                            code = str(item.get("itemcode") or "").strip()
+                            name = str(item.get("itemname") or "").strip()
+                            if not code or not name:
+                                raise ValueError("종목 코드 또는 이름이 비어 있습니다.")
+                            if str(item.get("sosok")) != sosok:
+                                raise ValueError(f"시장 구분 불일치: {market_name}, {code}")
+                            if code in seen_codes:
+                                raise ValueError(f"종목 코드 중복: {code}")
+                            seen_codes.add(code)
+                            change = str(item.get("upDownGb") or "").strip()
+                            direction = {"1": "1", "2": "1", "3": "0", "4": "2", "5": "2"}.get(change)
+                            if direction is None:
+                                raise ValueError(f"알 수 없는 등락 코드: {code}, {change}")
+                            all_rows.append({
+                                "TRD_DD": ymd,
+                                "ISU_SRT_CD": code,
+                                "ISU_CD": "",
+                                "ISU_ABBRV": name,
+                                "MKT_NM": market_name,
+                                "SECT_TP_NM": "",
+                                "TDD_CLSPRC": number(item, "nowPrice"),
+                                "FLUC_TP_CD": direction,
+                                "CMPPREVDD_PRC": "",
+                                "FLUC_RT": self.to_float_str_text(item.get("prevChangeRate")),
+                                "TDD_OPNPRC": number(item, "openPrice"),
+                                "TDD_HGPRC": number(item, "highPrice"),
+                                "TDD_LWPRC": number(item, "lowPrice"),
+                                "ACC_TRDVOL": number(item, "tradeVolume"),
+                                # API 값은 이미 원 단위이며, 백만원을 곱하지 않는다.
+                                "ACC_TRDVAL": number(item, "tradeAmount"),
+                                "MKTCAP": number(item, "marketSum"),
+                                "LIST_SHRS": number(item, "listedStockCnt"),
+                                "MKT_ID": market_id,
+                                "CRAWL_TYPE": "NAVER",
+                            })
+                            market_count += 1
+                    else:
+                        raise ValueError(f"{market_name}의 마지막 페이지를 확인하지 못했습니다.")
+                    self.log_signal_func(f"[NAVER] {market_name} 수집 완료: {market_count}건")
+        except (requests.RequestException, ValueError, TypeError) as e:
+            self.log_signal_func(f"❌ [NAVER] 오늘 데이터 수집 실패: {e}. 부분 결과는 사용하지 않습니다.")
+            return []
+
+        return all_rows
 
     def build_naver_session(self) -> requests.Session:
         session = requests.Session()
@@ -1841,6 +1945,13 @@ class ApiKrxNextradeSetWorker(BaseApiWorker):
             s += datetime.timedelta(days=1)
 
         return dates
+
+    def normalize_stock_code(self, value: Any, nxt: bool = False) -> str:
+        """6자리 종목코드의 영문을 보존하고 NXT의 접두 A만 제거한다."""
+        code = str(value or "").strip().upper()
+        if nxt and len(code) == 7 and code.startswith("A") and code[1:].isascii() and code[1:].isalnum():
+            code = code[1:]
+        return code
 
     def only_digits(self, s: Any) -> str:
         return "".join(ch for ch in str(s) if ch.isdigit())
