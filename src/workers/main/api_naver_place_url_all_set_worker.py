@@ -9,7 +9,7 @@ import re
 import requests
 import shutil
 import time
-from typing import Any, Dict, List, Optional, Union, Set, Pattern
+from typing import Any, Dict, List, Optional, Union, Set, Pattern, Iterator
 from urllib.parse import urlparse, parse_qs
 
 import pandas as pd
@@ -62,7 +62,8 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
         self._cleaned_up = False
         self._db_insert_failed = False
         self._column_defs: List[Dict[str, Any]] = []
-        self.image_size_mb: int = 1000
+        self.image_size_mb: Optional[int] = None
+        self.image_count: Optional[int] = None
         self.photo_source: str = "place"
         self.photo_media: str = "image"
         self.photo_scroll_delay: float = 0.5
@@ -380,12 +381,24 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
     # 데이터 세팅
     def data_set(self) -> None:
         value = self.get_setting_value(self.setting, "image_size")
-        try:
-            self.image_size_mb = int(value)
-        except (TypeError, ValueError):
-            raise ValueError(f"image_size 값이 올바르지 않습니다: {value}")
-        if not 1 <= self.image_size_mb <= self.LIMIT_IMAGE_SIZE_MB:
-            raise ValueError("image_size는 1 ~ 1000 MB 사이여야 합니다.")
+        self.image_size_mb = None
+        if value is not None and str(value).strip():
+            try:
+                self.image_size_mb = int(str(value).strip())
+            except (TypeError, ValueError):
+                raise ValueError(f"image_size 값이 올바르지 않습니다: {value}")
+            if not 1 <= self.image_size_mb <= self.LIMIT_IMAGE_SIZE_MB:
+                raise ValueError("image_size는 1 ~ 1000 MB 사이여야 합니다.")
+
+        count = self.get_setting_value(self.setting, "image_count")
+        self.image_count = None
+        if count is not None and str(count).strip():
+            try:
+                self.image_count = int(str(count).strip())
+            except (TypeError, ValueError):
+                raise ValueError(f"image_count 값이 올바르지 않습니다: {count}")
+            if self.image_count < 1:
+                raise ValueError("업체별 이미지 개수는 1 이상의 정수여야 합니다.")
 
         self.photo_source = str(self.get_setting_value(self.setting, "photo_source") or "place").strip().lower()
         self.photo_media = str(self.get_setting_value(self.setting, "photo_media") or "image").strip().lower()
@@ -408,10 +421,12 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
 
         self.url_list = [
             str(row[k]).strip()
-            for row in self.excel_data_list
+            for row in (self.excel_data_list or [])
             for k in row.keys()
-            if k.lower() == "url" and row.get(k) and str(row[k]).strip()
+            if str(k).lower() == "url" and row.get(k) and str(row[k]).strip()
         ]
+        direct_urls = str(self.get_setting_value(self.setting, "url_list") or "")
+        self.url_list.extend(url.strip() for url in direct_urls.split(",") if url.strip())
 
     # 드라이버 세팅
     def driver_set(self) -> None:
@@ -688,7 +703,7 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
         """})
         return driver
 
-    def _collect_photo_urls(self, place_id: str, name: str) -> List[str]:
+    def _collect_photo_urls(self, place_id: str, name: str) -> Iterator[List[str]]:
         """직접 API를 호출하지 않고 페이지 스크롤로 발생한 응답을 수집한다."""
         driver = self._get_photo_browser()
         self._photo_thumbnail_urls = {}
@@ -724,6 +739,7 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
                     f"통신 오류={state.get('errors')} / GraphQL 오류={state.get('graphqlErrors')}"
                 )
                 next_wait_log = now + 5
+            new_urls: List[str] = []
             for response in state.get("responses") or []:
                 response_count += 1
                 last_response_at = time.monotonic()
@@ -741,13 +757,21 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
                     original = photo.get("originalUrl")
                     if not isinstance(original, str) or not original.startswith(("http://", "https://")) or original in seen:
                         continue
+                    if self.image_count is not None and len(image_urls) >= self.image_count:
+                        break
                     seen.add(original)
                     image_urls.append(original)
+                    new_urls.append(original)
                     self._photo_thumbnail_urls[original] = photo.get("thumbnailUrl") or ""
                 self.log_signal_func(f"사진 응답 {response_count}회: {len(page_photos)}건 / 수집 {len(image_urls)}건")
                 cursors = response.get("cursors") or []
                 if cursors and all(isinstance(c, dict) and c.get("hasNext") is False for c in cursors):
                     completed = True
+            if new_urls:
+                yield new_urls
+            if self.image_count is not None and len(image_urls) >= self.image_count:
+                self.log_signal_func(f"이미지 수집 제한 {self.image_count}개 도달. 스크롤을 종료합니다.")
+                break
             if state.get("limited"):
                 self._increase_rest_after_429()
                 self.log_signal_func("⚠️ 사진 요청이 HTTP 429로 제한되어 부분 수집을 종료합니다.")
@@ -777,19 +801,16 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
                     break
             if not self._wait_crawl_delay(self.photo_scroll_delay):
                 break
-        return image_urls
+        return
 
     def fetch_place_image(self, place_id: str, name: str) -> List[str]:
-        try:
-            image_url_list = self._collect_photo_urls(place_id, name)
-        except Exception as e:
-            self.log_signal_func(f"[에러] 사진 화면 조회 실패: {place_id}: {e}")
+        if self.image_count is None and self.image_size_mb is None:
+            self.log_signal_func("이미지 개수와 용량이 모두 비어 있어 이미지 수집을 건너뜁니다.")
             return []
-        if not self.running or not image_url_list:
-            return image_url_list
+
         if not self.excel_driver:
             self.log_signal_func("[에러] excel_driver가 초기화되지 않았습니다.")
-            return image_url_list
+            return []
 
         safe_name = re.sub(r'[\\/:*?"<>|]+', "_", str(name))
         folder_name = f"{safe_name}({place_id})"
@@ -809,18 +830,47 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
         saved = 0
         saved_bytes = 0
-        max_bytes = self.image_size_mb * 1024 * 1024
-        self.log_signal_func(f"다운로드 용량 제한: {self.image_size_mb}MB (원본 이미지 파일 합계)")
-        self.log_signal_func(f"이미지 다운로드 시작: 총 {len(image_url_list)}개 / 저장 폴더: {folder}")
+        max_bytes = self.image_size_mb * 1024 * 1024 if self.image_size_mb is not None else None
+        self.log_signal_func(f"다운로드 용량 제한: {str(self.image_size_mb) + 'MB' if self.image_size_mb is not None else '없음'} (원본 이미지 파일 합계)")
+        self.log_signal_func(f"이미지 다운로드 시작 / 저장 폴더: {folder}")
+        image_url_list: List[str] = []
+        try:
+            for batch in self._collect_photo_urls(place_id, name):
+                image_url_list.extend(batch)
+                saved, saved_bytes, limit_reached = self._download_photo_batch(
+                    batch, len(image_url_list) - len(batch) + 1, folder, folder_name,
+                    saved, saved_bytes, max_bytes, ua,
+                )
+                if limit_reached or not self.running:
+                    break
+        except Exception as e:
+            self.log_signal_func(f"[에러] 사진 수집 중단: {place_id}: {e}")
+
+        self.log_signal_func(f"이미지 저장 완료: {saved}/{len(image_url_list)}개 / {saved_bytes / (1024 * 1024):.2f}MB")
+        if self.running and self.zip and saved:
+            try:
+                zip_path = shutil.make_archive(
+                    os.path.join(image_root, folder_name), "zip",
+                    root_dir=image_root, base_dir=folder_name,
+                )
+                self.log_signal_func(f"압축 완료: {zip_path}")
+            except Exception as e:
+                self.log_signal_func(f"압축 실패: {e}")
+        return image_url_list
+
+    def _download_photo_batch(
+        self, batch: List[str], start_index: int, folder: str, folder_name: str,
+        saved: int, saved_bytes: int, max_bytes: Optional[int], ua: str,
+    ) -> tuple[int, int, bool]:
         class ImageSizeLimitReached(Exception):
             pass
 
-        for idx, image_url in enumerate(image_url_list, 1):
+        for idx, image_url in enumerate(batch, start_index):
             if not self.running:
-                return image_url_list
-            if saved_bytes >= max_bytes:
+                return saved, saved_bytes, True
+            if max_bytes is not None and saved_bytes >= max_bytes:
                 self.log_signal_func(f"이미지 용량 제한 {self.image_size_mb}MB 도달. 다운로드를 종료합니다.")
-                break
+                return saved, saved_bytes, True
             thumbnail = self._photo_thumbnail_urls.get(image_url, "")
             candidates = [image_url]
             if thumbnail and thumbnail != image_url:
@@ -844,13 +894,13 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
                                 if not self.running:
                                     break
                                 if chunk:
-                                    if saved_bytes + file_bytes + len(chunk) > max_bytes:
+                                    if max_bytes is not None and saved_bytes + file_bytes + len(chunk) > max_bytes:
                                         raise ImageSizeLimitReached()
                                     f.write(chunk)
                                     file_bytes += len(chunk)
                         if not self.running:
                             os.remove(fpath)
-                            return image_url_list
+                            return saved, saved_bytes, True
                     saved += 1
                     saved_bytes += file_bytes
                     success = True
@@ -873,24 +923,15 @@ class ApiNaverPlaceUrlAllSetWorker(BaseApiWorker):
                     if url == candidates[-1]:
                         self.log_signal_func(f"⚠️ 이미지 다운로드 실패 ({idx}): {e}")
             if limit_reached:
-                break
+                return saved, saved_bytes, True
             failed = idx - saved
             self.log_signal_func(
-                f"이미지 다운로드 진행: {idx}/{len(image_url_list)}개 처리 / "
+                f"이미지 다운로드 진행: {idx}개 처리 / "
                 f"성공 {saved}개 / 실패 {failed}개 / "
-                f"용량 {saved_bytes / (1024 * 1024):.2f}MB / {self.image_size_mb}MB"
+                f"용량 {saved_bytes / (1024 * 1024):.2f}MB / "
+                f"{str(self.image_size_mb) + 'MB' if self.image_size_mb is not None else '제한 없음'}"
             )
-        self.log_signal_func(f"이미지 저장 완료: {saved}/{len(image_url_list)}개 / {saved_bytes / (1024 * 1024):.2f}MB")
-        if self.running and self.zip and saved:
-            try:
-                zip_path = shutil.make_archive(
-                    os.path.join(image_root, folder_name), "zip",
-                    root_dir=image_root, base_dir=folder_name,
-                )
-                self.log_signal_func(f"압축 완료: {zip_path}")
-            except Exception as e:
-                self.log_signal_func(f"압축 실패: {e}")
-        return image_url_list
+        return saved, saved_bytes, max_bytes is not None and saved_bytes >= max_bytes
 
     def _find_place_detail_key(self, root_query: Any, place_id: str) -> str:
         """네이버가 placeDetail input 필드를 바꿔도 현재 장소의 캐시 키를 찾는다."""

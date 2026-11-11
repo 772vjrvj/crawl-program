@@ -18,10 +18,10 @@ BASE_URL = "https://goodbye772.com"
 ADMIN_KEY = "gb7-admin-update-key-1234"
 
 # 키를 발급할 프로그램 ID
-PROGRAM_ID = "NAVER_CAFE_JOONGGONARA_AD"
+PROGRAM_ID = "NAVER_PLACE_URL_ALL"
 
 # 관리자 확인용 이름
-KEY_NAME = "네이버 중고나라 광고 / 지원마케팅"
+KEY_NAME = "네이버 플레이스 URL / 고소한기러기5359"
 
 # 만료일
 # 형식: YYYY-MM-DDTHH:MM:SS

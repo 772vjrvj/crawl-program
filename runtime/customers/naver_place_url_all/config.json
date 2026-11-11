@@ -7,9 +7,22 @@
   "worker_class": "src.workers.main.api_naver_place_url_all_set_worker:ApiNaverPlaceUrlAllSetWorker",
   "setting": [
     {
-      "name": "업체별 이미지 용량(MB) 1 ~ 1000",
+      "name": "URL 목록 (여러 개는 콤마로 구분)",
+      "code": "url_list",
+      "value": "https://m.place.naver.com/place/2035555290,\nhttps://m.place.naver.com/place/2041358539\n",
+      "type": "input",
+      "placeholder": ""
+    },
+    {
+      "name": "업체별 이미지 개수 (1 이상, 빈값: 미사용)",
+      "code": "image_count",
+      "value": 100,
+      "type": "input"
+    },
+    {
+      "name": "업체별 이미지 용량(MB) 1 ~ 1000 (빈값: 미사용)",
       "code": "image_size",
-      "value": 500,
+      "value": 100,
       "type": "input"
     },
     {
@@ -67,7 +80,7 @@
     {
       "name": "저장 폴더",
       "code": "folder_path",
-      "value": "",
+      "value": "E:\\git\\crawl-program",
       "type": "folder",
       "placeholder": "저장할 폴더를 선택하세요(기본 문서)",
       "button_text": "폴더 선택",
