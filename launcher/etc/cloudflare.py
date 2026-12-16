@@ -63,16 +63,16 @@ API_TIMEOUT_SEC = 30
 # ============================================================
 
 # 배포 대상 프로그램 ID
-PROGRAM_ID = "NAVER_PLACE_URL_ALL"
+PROGRAM_ID = "KRX_NEXTRADE"
 
 # 프로그램 버전
-VERSION = "3.0.0"
+VERSION = "8.0.0"
 
 # Cloudflare R2 버전 폴더명
-DIR_NAME = "v3_0_0"
+DIR_NAME = "v8_0_0"
 
 # Cloudflare R2 ZIP 파일명
-FILE_NAME = "v3_0_0.zip"
+FILE_NAME = "v8_0_0.zip"
 
 # 신규 릴리스 사용 여부
 ENABLED = True

@@ -18,12 +18,12 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', 'GB7'),
             StringStruct('FileDescription', 'CrawlProgram'),
-            StringStruct('FileVersion', '3.0.0'),
+            StringStruct('FileVersion', '3.1.0'),
             StringStruct('InternalName', 'CrawlProgram'),
             StringStruct('LegalCopyright', '© 2026 GB7'),
             StringStruct('OriginalFilename', 'CrawlProgram.exe'),
             StringStruct('ProductName', 'CrawlProgram'),
-            StringStruct('ProductVersion', '3.0.0')
+            StringStruct('ProductVersion', '3.1.0')
           ]
         )
       ]

@@ -18,10 +18,10 @@ BASE_URL = "https://goodbye772.com"
 ADMIN_KEY = "gb7-admin-update-key-1234"
 
 # 키를 발급할 프로그램 ID
-PROGRAM_ID = "NAVER_PLACE_URL_ALL"
+PROGRAM_ID = "KRX_NEXTRADE"
 
 # 관리자 확인용 이름
-KEY_NAME = "네이버 플레이스 URL / 고소한기러기5359"
+KEY_NAME = "KRX_NEXTRADE / 사랑스러운지식인943"
 
 # 만료일
 # 형식: YYYY-MM-DDTHH:MM:SS

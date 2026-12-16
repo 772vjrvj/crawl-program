@@ -11,37 +11,37 @@
     {
       "name": "[조건1] 일 거래대금[억](콤마없이) 이상(▲)",
       "code": "price_sum1",
-      "value": 5000,
+      "value": 500,
       "type": "input"
     },
     {
       "name": "[조건1] 일 등락률(%)(숫자) 이상(▲)",
       "code": "rate1",
-      "value": "",
+      "value": 2,
       "type": "input"
     },
     {
       "name": "[조건2] 일 거래대금[억](콤마없이) 이상(▲)",
       "code": "price_sum2",
-      "value": "",
+      "value": 100,
       "type": "input"
     },
     {
       "name": "[조건2] 일 등락률(%)(숫자) 이상(▲)",
       "code": "rate2",
-      "value": "",
+      "value": 3,
       "type": "input"
     },
     {
       "name": "날짜(YYYYMMDD) 시작",
       "code": "fr_date",
-      "value": 20260501,
+      "value": 20261112,
       "type": "input"
     },
     {
       "name": "날짜(YYYYMMDD) 종료",
       "code": "to_date",
-      "value": 20260506,
+      "value": 20261112,
       "type": "input"
     },
     {

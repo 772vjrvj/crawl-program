@@ -179,6 +179,9 @@ class SeleniumUtils:
         # 이미지 로딩 차단(속도/트래픽 절감용)
         self.block_images: bool = False
 
+        # 다운로드 경로를 지정하지 않으면 Chrome 기본 설정을 사용한다.
+        self.download_dir: Optional[str] = None
+
         # CDP Network.enable 호출 여부(세션 단위)
         self._net_enabled: bool = False
 
@@ -604,14 +607,51 @@ class SeleniumUtils:
             opts.add_argument("--headless=new")
 
         # 이미지 로딩 차단(속도 향상/트래픽 절감)
+        # if self.block_images:
+        #     opts.add_experimental_option(
+        #         "prefs",
+        #         {
+        #             "profile.managed_default_content_settings.images": 2,
+        #             "profile.default_content_setting_values.notifications": 2,
+        #         },
+        #     )
+
+        # Chrome 환경설정
+        prefs = {}
+
+        # 이미지 로딩 차단
         if self.block_images:
-            opts.add_experimental_option(
-                "prefs",
+            prefs.update(
                 {
                     "profile.managed_default_content_settings.images": 2,
                     "profile.default_content_setting_values.notifications": 2,
-                },
+                }
             )
+
+        # 다운로드 폴더가 지정된 경우에만 자동 다운로드 설정
+        if self.download_dir:
+            download_dir = os.path.abspath(self.download_dir)
+            os.makedirs(download_dir, exist_ok=True)
+
+            prefs.update(
+                {
+                    # 파일 저장 위치
+                    "download.default_directory": download_dir,
+
+                    # 저장 위치를 매번 묻지 않음
+                    "download.prompt_for_download": False,
+
+                    # 필요한 경우 다운로드 폴더 생성
+                    "download.directory_upgrade": True,
+
+                    # PDF를 Chrome 내부에서 열지 않고 다운로드
+                    "plugins.always_open_pdf_externally": True,
+                }
+            )
+
+        if prefs:
+            opts.add_experimental_option("prefs", prefs)
+
 
         # 모바일 모드일 때 mobile emulation 적용
         if final_view_mode == "mobile":

@@ -3,6 +3,30 @@
   "key": "COMENTO_QNA",
   "color": "#ccc",
   "enabled": true,
+  "db_name": "comento_qna",
+  "db_common_name": "worker_job_hist",
+  "search_col_list": [
+    {
+      "code": "keyword",
+      "value": "키워드"
+    },
+    {
+      "code": "q_questionNo",
+      "value": "질문 번호"
+    },
+    {
+      "code": "m_title",
+      "value": "질문 제목"
+    },
+    {
+      "code": "q_company",
+      "value": "회사"
+    },
+    {
+      "code": "a_content",
+      "value": "응답 내용"
+    }
+  ],
   "worker_class": "src.workers.main.api_comento_qna_set_worker:ApiComentoQnaSetWorker",
   "setting": [
     {
