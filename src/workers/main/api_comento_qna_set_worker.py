@@ -108,6 +108,11 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
                 self.db_repository.set_job_result("FAIL", "키워드가 비어 있습니다.")
                 return False
 
+            start_number = self._read_range_number("start_number", "시작 순번") or 1
+            end_number = self._read_range_number("end_number", "종료 순번")
+            if end_number is not None and end_number < start_number:
+                raise ValueError("종료 순번은 시작 순번보다 작을 수 없습니다.")
+
             self.wait_for_user_confirmation()
             if self._stop_event.is_set():
                 return False
@@ -121,7 +126,15 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
                     self.db_repository.set_job_result("FAIL", "수집된 목록이 없습니다.")
                 return False
 
-            self.fetch_and_save_details(all_items)
+            total_items = len(all_items)
+            selected_items = all_items[start_number - 1:end_number]
+            if not selected_items:
+                raise ValueError(f"지정한 순번에 해당하는 질문이 없습니다. 전체 질문 수: {total_items}")
+            self.log_signal_func(
+                f"✅ 수집 범위: 전체 {total_items}건 중 {start_number}~"
+                f"{min(end_number or total_items, total_items)}번 / {len(selected_items)}건"
+            )
+            self.fetch_and_save_details(selected_items, start_number, total_items)
 
             if self._stop_event.is_set() or not self.running:
                 self.db_repository.set_job_result("STOP", "사용자 중단")
@@ -142,6 +155,15 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
             if self.db_repository and (self._stop_event.is_set() or not self.running):
                 self.db_repository.set_job_result("STOP", "사용자 중단")
             self.cleanup()
+
+    def _read_range_number(self, code: str, label: str) -> Optional[int]:
+        value = self.get_setting_value(self.setting, code)
+        text = str(value if value is not None else "").strip()
+        if not text:
+            return None
+        if not re.fullmatch(r"[0-9]+", text) or int(text) < 1:
+            raise ValueError(f"{label}은 1 이상의 정수를 입력해 주세요.")
+        return int(text)
 
     def _clean_text(self, value: Any) -> str:
         if value is None:
@@ -512,7 +534,9 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
 
         return rows
 
-    def fetch_and_save_details(self, all_items: List[Dict[str, Any]]) -> None:
+    def fetch_and_save_details(
+        self, all_items: List[Dict[str, Any]], start_number: int = 1, total_items: Optional[int] = None
+    ) -> None:
         total = len(all_items)
         saved_rows = 0
 
@@ -573,7 +597,8 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
             self.before_pro_value = pro_value
 
             self.log_signal_func(
-                f"✅ 상세 수집 중 / {idx}/{total} / request_no={item.get('request_no')} / 저장 rows={saved_rows}"
+                f"✅ 상세 수집 중 / {idx}/{total} / 전체 순번={start_number + idx - 1}/{total_items or total}"
+                f" / request_no={item.get('request_no')} / 저장 rows={saved_rows}"
             )
             self._stop_event.wait(random.uniform(0.5, 1))
 
