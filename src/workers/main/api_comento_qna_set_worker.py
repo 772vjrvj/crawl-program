@@ -19,7 +19,16 @@ from src.utils.selenium_utils import SeleniumUtils
 from src.workers.api_base_worker import BaseApiWorker
 
 
+class CollectionCancelled(Exception):
+    """대기 중 사용자가 수집을 중단했다."""
+
+
 class ApiComentoQnaSetWorker(BaseApiWorker):
+    REQUEST_DELAY_MIN = 2.0
+    REQUEST_DELAY_MAX = 4.0
+    BREAK_EVERY_REQUESTS = 100
+    BREAK_SECONDS = 300
+
     DB_COLUMN_LABELS = {
         "keyword": "키워드", "q_questionNo": "질문 번호", "q_createdAt": "질문 등록일",
         "q_content": "질문 내용", "q_category": "카테고리", "q_company": "회사",
@@ -53,6 +62,7 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
         self.folder_path: str = ""
         self.current_cookie_str: Optional[str] = None
         self.out_dir: str = "output_comento_qna"
+        self._request_count = 0
 
     # 초기화
     def init(self) -> bool:
@@ -146,6 +156,9 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
             self.log_signal_func("✅ main 종료")
             return True
 
+        except CollectionCancelled:
+            self.log_signal_func("⏹️ 사용자 요청으로 수집을 중단합니다.")
+            return False
         except Exception as e:
             self.log_signal_func(f"크롤링 에러: {e}")
             if self.db_repository:
@@ -169,6 +182,22 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
         if value is None:
             return ""
         return re.sub(r"\s+", " ", str(value)).strip()
+
+    def _wait_before_request(self) -> None:
+        """검색·상세·답변 등 실제 요청을 모두 같은 속도로 제한한다."""
+        if self._stop_event.is_set() or not self.running:
+            raise CollectionCancelled()
+        if self._request_count:
+            if self._request_count % self.BREAK_EVERY_REQUESTS == 0:
+                delay = self.BREAK_SECONDS
+                self.log_signal_func(
+                    f"⏸️ 요청 {self._request_count}회 완료 / {delay}초 휴식합니다."
+                )
+            else:
+                delay = random.uniform(self.REQUEST_DELAY_MIN, self.REQUEST_DELAY_MAX)
+            if self._stop_event.wait(delay) or not self.running:
+                raise CollectionCancelled()
+        self._request_count += 1
 
     def _build_search_api_headers(self, keyword: str) -> Dict[str, str]:
         headers = {
@@ -207,13 +236,17 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
 
         headers = self._build_search_api_headers(keyword)
 
-        resp = self.api_client.get(
-            base_url,
-            headers=headers,
-            params=params
+        self._wait_before_request()
+        # 공통 APIClient.get은 HTTP 오류를 삼키므로 여기서는 응답을 직접 검사한다.
+        resp = self.api_client.session.get(
+            base_url, headers=headers, params=params,
+            timeout=self.api_client.timeout, verify=self.api_client.verify,
         )
-
-        return resp or {}
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise ValueError("검색 API 응답 형식이 올바르지 않습니다.")
+        return data
 
     def fetch_all_list(self, keywords: List[str]) -> List[Dict[str, Any]]:
         keyword_first_map: Dict[str, Dict[str, Any]] = {}
@@ -233,7 +266,6 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
             keyword_page_map[keyword] = last_page
 
             self.log_signal_func(f"✅ 키워드='{keyword}' / 전체 페이지={last_page} / 전체 건수={total}")
-            time.sleep(random.uniform(0.5, 1.0))
 
         all_items: List[Dict[str, Any]] = []
         seen_keys = set()
@@ -269,7 +301,6 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
                     all_items.append(merged)
 
                 self.log_signal_func(f"✅ 목록 수집 중 / keyword={keyword} / page={page} / 누적={len(all_items)}")
-                time.sleep(random.uniform(0.8, 1.0))
 
         self.total_cnt = len(all_items)
         self.log_signal_func(f"✅ 검색 API 수집 완료 / 총 {self.total_cnt}건")
@@ -326,15 +357,8 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
         url = self._build_detail_url(item)
         headers = self._build_detail_headers(item)
 
+        self._wait_before_request()
         resp = requests.get(url, headers=headers, timeout=(10, 30))
-        if resp.status_code >= 500 and "cookie" in headers:
-            # 공개 상세 페이지는 로그인 쿠키 없이도 볼 수 있으므로 서버 오류 시 재시도한다.
-            self.log_signal_func(
-                f"⚠️ 상세 페이지 HTTP {resp.status_code} / request_no={item.get('request_no')} / 쿠키 없이 재시도"
-            )
-            resp.close()
-            anonymous_headers = {key: value for key, value in headers.items() if key.lower() != "cookie"}
-            resp = requests.get(url, headers=anonymous_headers, timeout=(10, 30))
         resp.raise_for_status()
         return resp.text
 
@@ -343,6 +367,7 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
         answers: List[Dict[str, Any]] = []
         page = 1
         while not self._stop_event.is_set() and self.running:
+            self._wait_before_request()
             resp = requests.get(
                 "https://comento.kr/api/read-case/show/public-answer-list",
                 params={"page": page, "perPage": 10, "requestNo": question_no, "isBot": "false"},
@@ -364,6 +389,8 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
             if not records or page >= last_page:
                 break
             page += 1
+        if self._stop_event.is_set() or not self.running:
+            raise CollectionCancelled()
         return answers
 
     def _extract_next_f_payloads(self, text: str) -> List[str]:
@@ -547,6 +574,7 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
 
             row_start_at = time.strftime("%Y-%m-%d %H:%M:%S")
             error_message = None
+            error_status = None
             try:
                 html = self._request_detail_page(item)
                 detail = self._parse_detail_page(html, item)
@@ -555,13 +583,21 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
                     if question_no:
                         try:
                             detail["answers"] = self._request_public_answers(question_no)
+                        except CollectionCancelled:
+                            raise
                         except Exception as e:
                             self.log_signal_func(f"⚠️ 답변 API 실패 / request_no={question_no} / {e}")
                             error_message = f"답변 API 실패: {e}"
+                            response = getattr(e, "response", None)
+                            error_status = response.status_code if response is not None else None
                 rows = self._detail_to_rows(detail, item)
+            except CollectionCancelled:
+                raise
             except Exception as e:
                 self.log_signal_func(f"⚠️ 상세 실패 / request_no={item.get('request_no')} / {e}")
                 error_message = f"상세 조회 실패: {e}"
+                response = getattr(e, "response", None)
+                error_status = response.status_code if response is not None else None
                 rows = [{
                     "키워드": item.get("keyword", ""),
                     "질문 번호": item.get("request_no", ""),
@@ -597,10 +633,14 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
             self.before_pro_value = pro_value
 
             self.log_signal_func(
-                f"✅ 상세 수집 중 / {idx}/{total} / 전체 순번={start_number + idx - 1}/{total_items or total}"
+                f"{'⚠️ 상세 실패' if error_message else '✅ 상세 수집 중'} / {idx}/{total} / 전체 순번={start_number + idx - 1}/{total_items or total}"
                 f" / request_no={item.get('request_no')} / 저장 rows={saved_rows}"
             )
-            self._stop_event.wait(random.uniform(0.5, 1))
+            if error_message and error_status != 404:
+                raise RuntimeError(
+                    f"오류로 수집 중단 / 다시 확인할 시작 순번={start_number + idx - 1} / "
+                    f"request_no={item.get('request_no')} / {error_message}"
+                )
 
         self.log_signal_func(f"✅ 상세 수집 및 DB 저장 완료 / rows={saved_rows}")
 
@@ -645,7 +685,7 @@ class ApiComentoQnaSetWorker(BaseApiWorker):
     def driver_set(self) -> None:
         self.excel_driver = ExcelUtils(self.log_signal_func)
         self.file_driver = FileUtils(self.log_signal_func)
-        self.api_client = APIClient(use_cache=False, log_func=self.log_signal_func)
+        self.api_client = APIClient(use_cache=False, retries=0, log_func=self.log_signal_func)
         self.log_signal_func("✅ driver_set 완료")
 
         self.selenium_driver = SeleniumUtils(
